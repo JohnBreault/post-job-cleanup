@@ -1,92 +1,153 @@
-# Post-job cleanup script for Windows Server GHES self-hosted runner
-# Cleans the _work directory to remove leftover files from previous Actions runs,
-# while preserving the _tool cache.
+# Post-job cleanup script for Windows GHES self-hosted runners.
+# Removes everything a job can leave behind (workspace, temp files, caches, credentials,
+# Docker state) so it is not visible to the next job, while preserving the _tool cache.
 #
-# Usage: Configure ACTIONS_RUNNER_HOOK_JOB_COMPLETED in the runner's .env file
-# See: https://docs.github.com/en/enterprise-server@3.20/actions/how-tos/manage-runners/self-hosted-runners/run-scripts
+# Usage: set ACTIONS_RUNNER_HOOK_JOB_COMPLETED in the runner's .env file.
+# See: https://docs.github.com/en/enterprise-server@3.22/actions/how-tos/manage-runners/self-hosted-runners/run-scripts
+#
+# The runner invokes this as: pwsh -command ". '<file>'" (falling back to Windows PowerShell 5.1).
+# Keep this file ASCII-only: 5.1 reads BOM-less files as Windows-1252 and fails to parse non-ASCII.
+# Failures are counted and logged as warnings. Always exit successfully so cleanup
+# failures do not change the workflow result.
 
-$WorkDir = "C:\actions-runner\_work"
+$Prefix = "[cleanup-post-job]"
 $PreserveDir = "_tool"
+$DockerTimeout = 300
+$script:Errors = 0
 
-Write-Output "[cleanup-post-job] Starting post-job cleanup..."
-
-if (-not (Test-Path -Path $WorkDir)) {
-    Write-Output "[cleanup-post-job] Work directory does not exist: $WorkDir — nothing to clean."
+trap {
+    Write-Host "::warning::$Prefix Unexpected cleanup error: $_. Data from this job may remain on the runner."
     exit 0
 }
 
-Write-Output "[cleanup-post-job] Cleaning contents of: $WorkDir (preserving $PreserveDir)"
+function Write-Log([string]$Message) { Write-Host "$Prefix $Message" }
+function Write-Warn([string]$Message) { Write-Host "::warning::$Prefix $Message" }
+function Write-Fail([string]$Message) { Write-Warn $Message; $script:Errors++ }
 
-try {
-    $items = Get-ChildItem -Path $WorkDir -Force
-
-    foreach ($item in $items) {
-        if ($item.Name -eq $PreserveDir) {
-            Write-Output "[cleanup-post-job] Preserving: $($item.FullName)"
-            continue
-        }
-        Write-Output "[cleanup-post-job] Removing: $($item.FullName)"
-        Remove-Item -Path $item.FullName -Recurse -Force -ErrorAction Stop
-    }
-
-    Write-Output "[cleanup-post-job] File cleanup complete."
-
-    # Clean TEMP directory to remove temporary files left by the workflow
-    $TempDir = $env:TEMP
-    if ($TempDir -and (Test-Path -Path $TempDir)) {
-        Write-Output "[cleanup-post-job] Cleaning TEMP directory: $TempDir"
-        $tempItems = Get-ChildItem -Path $TempDir -Force -ErrorAction SilentlyContinue
-        foreach ($tempItem in $tempItems) {
-            Write-Output "[cleanup-post-job] Removing temp item: $($tempItem.FullName)"
-            Remove-Item -Path $tempItem.FullName -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        Write-Output "[cleanup-post-job] TEMP cleanup complete."
-    }
-
-    # Clean user home directory caches that workflows and package managers leave behind
-    $RunnerHome = $env:USERPROFILE
-    $CacheDirs = @(".npm", ".nuget", ".cache", ".m2", ".gradle", ".cargo", ".rustup", ".dotnet",
-                    "AppData\Local\NuGet", "AppData\Local\pip")
-    Write-Output "[cleanup-post-job] Cleaning user caches in $RunnerHome..."
-    foreach ($cache in $CacheDirs) {
-        $target = Join-Path -Path $RunnerHome -ChildPath $cache
-        if (Test-Path -Path $target) {
-            Write-Output "[cleanup-post-job] Removing cache: $target"
-            Remove-Item -Path $target -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-    Write-Output "[cleanup-post-job] User cache cleanup complete."
-
-    # Prune all unused Docker data (images, containers, volumes, networks)
-    # Wrap with a timeout to prevent blocking job execution indefinitely.
-    $DockerTimeout = 300
-    Write-Output "[cleanup-post-job] Pruning Docker system (timeout: ${DockerTimeout}s)..."
-    if (Get-Command docker -ErrorAction SilentlyContinue) {
-        $dockerJob = Start-Job -ScriptBlock { docker system prune -a --volumes --force 2>&1 }
-        $completed = $dockerJob | Wait-Job -Timeout $DockerTimeout
-        if ($completed) {
-            Receive-Job -Job $dockerJob
-            if ($dockerJob.State -eq 'Completed') {
-                Write-Output "[cleanup-post-job] Docker prune complete."
-            }
-            else {
-                Write-Output "[cleanup-post-job] Docker prune failed, continuing anyway."
-            }
+# Never follows junctions/symlinks: Windows PowerShell 5.1's Remove-Item -Recurse does, and would
+# delete the link target's contents. `rd /s` removes links without traversing them and handles
+# read-only files and long paths (via \\?\).
+function Remove-PathSafe([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    Write-Log "Removing: $Path"
+    if ($item.PSIsContainer) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            cmd /c rd "\\?\$($item.FullName)" 2>$null
         }
         else {
-            Stop-Job -Job $dockerJob
-            Write-Output "[cleanup-post-job] Docker prune timed out after ${DockerTimeout}s, continuing anyway."
+            cmd /c rd /s /q "\\?\$($item.FullName)" 2>$null
         }
-        Remove-Job -Job $dockerJob -Force
     }
     else {
-        Write-Output "[cleanup-post-job] Docker not found, skipping prune."
+        Remove-Item -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue
     }
+    if (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue) {
+        Write-Fail "Could not remove: $Path"
+    }
+}
 
-    Write-Output "[cleanup-post-job] Cleanup complete."
-    exit 0
+Write-Log "Starting post-job cleanup as $([Environment]::UserName)..."
+
+# RUNNER_TEMP is <work dir>\_temp, so this follows the runner's configured work directory.
+$WorkDir = if ($env:RUNNER_TEMP) { Split-Path -Parent $env:RUNNER_TEMP } else { "" }
+$RunnerHome = $env:USERPROFILE
+
+if (-not $WorkDir -or -not [IO.Path]::IsPathRooted($WorkDir) -or $WorkDir -eq [IO.Path]::GetPathRoot($WorkDir) -or
+    $WorkDir.TrimEnd('\') -eq "$RunnerHome".TrimEnd('\') -or -not (Test-Path -LiteralPath $WorkDir -PathType Container)) {
+    Write-Fail "Refusing to clean work directory '$WorkDir' (RUNNER_TEMP='$env:RUNNER_TEMP'); is this running as a runner hook?"
 }
-catch {
-    Write-Error "[cleanup-post-job] Error during cleanup: $_"
-    exit 1
+else {
+    Write-Log "Cleaning contents of: $WorkDir (preserving $PreserveDir)"
+    foreach ($item in Get-ChildItem -LiteralPath $WorkDir -Force) {
+        if ($item.Name -eq $PreserveDir) {
+            Write-Log "Preserving: $($item.FullName)"
+            continue
+        }
+        Remove-PathSafe $item.FullName
+    }
 }
+
+# TEMP is per-user, so everything in it can hold job data. Locked files (usually a process the
+# job left running) count as failures: the data is still on the runner.
+$TempDir = $env:TEMP
+if ($TempDir -and (Test-Path -LiteralPath $TempDir)) {
+    Write-Log "Cleaning TEMP directory: $TempDir"
+    $tempItems = Get-ChildItem -LiteralPath $TempDir -Force -ErrorAction SilentlyContinue -ErrorVariable listErrors
+    if ($listErrors) { Write-Fail "Could not fully list TEMP directory: $TempDir" }
+    foreach ($item in $tempItems) {
+        Remove-PathSafe $item.FullName
+    }
+}
+
+# Package caches, credential/config files that commonly hold tokens, and global tool installs
+# (binaries planted in npm globals land on later jobs' PATH).
+$HomeItems = @(
+    ".npm", ".nuget", ".cache", ".m2", ".gradle", ".cargo", ".rustup", ".dotnet", ".yarn", ".conda",
+    "AppData\Local\NuGet", "AppData\Local\pip", "AppData\Local\npm-cache", "AppData\Local\Yarn",
+    ".docker", ".gitconfig", ".git-credentials", ".config\git", ".config\gh", ".config\gcloud", ".config\helm",
+    ".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc", ".netrc", "_netrc", ".aws", ".azure", ".kube", ".gnupg",
+    ".terraform.d", ".vault-token",
+    "AppData\Roaming\NuGet", "AppData\Roaming\npm", "AppData\Roaming\pip", "AppData\Roaming\GitHub CLI",
+    "AppData\Roaming\gcloud", "AppData\Roaming\gnupg", "AppData\Roaming\terraform.rc"
+)
+if ($RunnerHome -and (Test-Path -LiteralPath $RunnerHome)) {
+    Write-Log "Cleaning caches and credentials in $RunnerHome..."
+    foreach ($name in $HomeItems) {
+        Remove-PathSafe (Join-Path $RunnerHome $name)
+    }
+    # SSH keys, known_hosts and config left by jobs; keep authorized_keys so admins keep access.
+    $SshDir = Join-Path $RunnerHome ".ssh"
+    foreach ($item in Get-ChildItem -LiteralPath $SshDir -Force -ErrorAction SilentlyContinue) {
+        if ($item.Name -ne "authorized_keys") { Remove-PathSafe $item.FullName }
+    }
+}
+else {
+    Write-Fail "USERPROFILE '$RunnerHome' not found; caches and credentials were not cleaned."
+}
+
+# Docker: remove every container (running ones are never pruned) and every volume
+# (`system prune --volumes` skips named volumes on Docker 23+), then prune the rest.
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    Write-Log "Docker not found, skipping."
+}
+else {
+    Write-Log "Cleaning Docker (timeout: ${DockerTimeout}s)..."
+    $job = Start-Job -ScriptBlock {
+        docker info *> $null
+        if ($LASTEXITCODE) { return "unreachable" }
+        function Invoke-Docker {
+            $out = docker @args 2>&1
+            if ($LASTEXITCODE) { throw "docker $args failed (exit $LASTEXITCODE): $out" }
+            $out
+        }
+        $containers = @(Invoke-Docker ps -aq)
+        if ($containers) { Invoke-Docker rm -f @containers | Out-Host }
+        Invoke-Docker system prune -a --volumes --force | Out-Host
+        $volumes = @(Invoke-Docker volume ls -q)
+        if ($volumes) { Invoke-Docker volume rm -f @volumes | Out-Host }
+        "ok"
+    }
+    if (-not ($job | Wait-Job -Timeout $DockerTimeout)) {
+        Stop-Job -Job $job
+        Write-Fail "Docker cleanup timed out after ${DockerTimeout}s."
+    }
+    else {
+        $result = Receive-Job -Job $job -ErrorAction SilentlyContinue -ErrorVariable dockerErrors
+        if ($result -eq "unreachable") {
+            Write-Warn "Docker daemon not reachable by $([Environment]::UserName), skipping Docker cleanup."
+        }
+        elseif ($job.State -ne "Completed" -or $result -ne "ok") {
+            Write-Fail "Docker cleanup failed: $dockerErrors"
+        }
+    }
+    Remove-Job -Job $job -Force
+}
+
+if ($script:Errors -gt 0) {
+    Write-Warn "Cleanup incomplete: $($script:Errors) problem(s). Data from this job may remain on the runner."
+}
+else {
+    Write-Log "Cleanup complete."
+}
+exit 0
